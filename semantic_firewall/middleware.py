@@ -14,13 +14,13 @@ class FastAPIFirewallRoute(APIRoute):
 
         async def custom_route_handler(request: Request) -> Response:
             response: Response = await original_route_handler(request)
-            
+
             if self.engine and isinstance(response, StreamingResponse):
                 original_iterator = response.body_iterator
-                
-                async def sse_filter_wrapper():
+
+                async def sse_parse_wrapper():
+                    """Parses SSE bytes into dicts for the engine."""
                     async for chunk in original_iterator:
-                        # OpenAI streams as SSE: b'data: {"id": ...}\n\n'
                         if isinstance(chunk, bytes) and chunk.startswith(b'data: '):
                             data_str = chunk.decode('utf-8').strip()
                             if data_str == 'data: [DONE]':
@@ -37,7 +37,7 @@ class FastAPIFirewallRoute(APIRoute):
                             yield chunk
 
                 async def engine_wrapper():
-                    async for processed in self.engine.stream_filter(sse_filter_wrapper()):
+                    async for processed in self.engine.stream_filter(sse_parse_wrapper()):
                         yield processed
 
                 response.body_iterator = engine_wrapper()
