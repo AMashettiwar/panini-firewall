@@ -24,23 +24,35 @@ class FastAPIFirewallRoute(APIRoute):
                         if isinstance(chunk, bytes) and chunk.startswith(b'data: '):
                             data_str = chunk.decode('utf-8').strip()
                             if data_str == 'data: [DONE]':
-                                yield chunk
+                                yield {"done": True}
                                 continue
                             if data_str.startswith('data: '):
                                 data_str = data_str[6:]
                             try:
-                                data = json.loads(data_str)
-                                yield data
+                                yield json.loads(data_str)
                             except json.JSONDecodeError:
-                                yield chunk
+                                pass
                         else:
                             yield chunk
 
-                async def engine_wrapper():
+                async def sse_reconstruct_wrapper():
+                    """Reconstructs OpenAI SSE bytes from engine output."""
                     async for processed in self.engine.stream_filter(sse_parse_wrapper()):
-                        yield processed
+                        if isinstance(processed, dict):
+                            if processed.get("done"):
+                                yield b'data: [DONE]\n\n'
+                            else:
+                                yield f"data: {json.dumps(processed)}\n\n".encode('utf-8')
+                        elif isinstance(processed, str):
+                            # Engine yielded a transformed string. Wrap it in OpenAI format.
+                            openai_chunk = {
+                                "id": "chatcmpl-firewall",
+                                "object": "chat.completion.chunk",
+                                "choices": [{"delta": {"content": processed}}]
+                            }
+                            yield f"data: {json.dumps(openai_chunk)}\n\n".encode('utf-8')
 
-                response.body_iterator = engine_wrapper()
+                response.body_iterator = sse_reconstruct_wrapper()
             return response
 
         return custom_route_handler

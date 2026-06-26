@@ -45,13 +45,15 @@ class FirewallEngine:
 
             if matched:
                 yield processed_text
-                context = (context + full_buffered_text)[-look_back:]
+                # FIX: Update context with PROCESSED text to prevent infinite re-matching
+                context = (context + processed_text)[-look_back:]
                 buffer = []
             elif len(buffer) > look_ahead:
                 current = buffer.pop(0)
                 context = (context + current)[-look_back:]
                 yield current
 
+        # Flush remaining buffer
         while buffer:
             full_buffered_text = "".join(buffer)
             full_context = context + full_buffered_text
@@ -59,7 +61,7 @@ class FirewallEngine:
             
             if matched:
                 yield processed_text
-                context = (context + full_buffered_text)[-look_back:]
+                context = (context + processed_text)[-look_back:]
                 buffer = []
             else:
                 current = buffer.pop(0)
