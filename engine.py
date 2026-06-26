@@ -1,90 +1,80 @@
-from fastapi import FastAPI, Request, Response
-from fastapi.routing import APIRoute
-from pydantic import BaseModel
-from starlette.responses import StreamingResponse
-from typing import Callable, AsyncGenerator, Any
-
-class FirewallViolation(Exception):
-    pass
-
-class RuleDefinition(BaseModel):
-    id: str
-    priority: int
-    condition_lambda: Callable[[str, str], bool]
-    transform_lambda: Callable[[str], str]
-
-    class Config:
-        arbitrary_types_allowed = True
+from typing import AsyncGenerator, Any
+from .models import RuleDefinition, FirewallViolation
 
 class FirewallEngine:
     def __init__(self, rules: list[RuleDefinition]):
-        # Sort rules by priority descending (higher priority evaluated first)
+        # Sort by priority descending (Highest priority evaluated first)
         self.rules = sorted(rules, key=lambda r: r.priority, reverse=True)
 
-    async def evaluate_chunk(self, context: str, current_text: str) -> str:
+    async def evaluate_buffer(self, context: str, current_text: str) -> tuple[str, bool]:
+        """
+        Evaluates the text against the rule matrix.
+        Returns (transformed_text, was_matched).
+        Implements Utsarga-Apavāda: first match (highest priority) wins.
+        """
         for rule in self.rules:
             if rule.condition_lambda(context, current_text):
-                # If transform_lambda returns None or raises, we could handle it.
-                # For now, assume it returns a valid string or raises FirewallViolation.
-                return rule.transform_lambda(current_text)
-        return current_text
+                if rule.id == "block":
+                    raise FirewallViolation(f"Rule {rule.id} violated. Hard block triggered.")
+                return rule.transform_lambda(current_text), True
+        return current_text, False
 
     async def stream_filter(
-        self, 
-        stream: AsyncGenerator[Any, None], 
-        look_back: int = 50, 
+        self,
+        stream: AsyncGenerator[Any, None],
+        look_back: int = 50,
         look_ahead: int = 10
     ) -> AsyncGenerator[str, None]:
-        buffer = []
+        """
+        Asymmetric sliding window token evaluation.
+        Handles raw strings or OpenAI ChatCompletionChunk objects.
+        """
+        buffer: list[str] = []
         context = ""
-        
+
         async for chunk in stream:
-            # Extract text from OpenAI stream chunk or assume string
-            if hasattr(chunk, 'choices') and chunk.choices:
+            # 1. Extract text from OpenAI stream chunk or raw string
+            if hasattr(chunk, "choices") and chunk.choices:
                 text = chunk.choices[0].delta.content
+            elif isinstance(chunk, str):
+                text = chunk
             else:
-                text = str(chunk)
-                
-            if text:
-                buffer.append(text)
-                # Only emit when we have enough look-ahead context
-                if len(buffer) > look_ahead:
-                    current = buffer.pop(0)
-                    # Context includes look-back and current look-ahead buffer
-                    full_context = context + "".join(buffer)
-                    processed = await self.evaluate_chunk(full_context, current)
-                    context = (context + current)[-look_back:]
-                    yield processed
-            else:
+                text = None
+
+            if not text:
                 yield chunk
+                continue
 
-        # Flush remaining buffer
+            buffer.append(text)
+
+            # 2. Check rules against the full buffer (Context + Look-ahead)
+            full_buffered_text = "".join(buffer)
+            full_context = context + full_buffered_text
+            
+            processed_text, matched = await self.evaluate_buffer(full_context, full_buffered_text)
+
+            if matched:
+                # Exception rule matched: transform entire buffer, clear it, and emit
+                yield processed_text
+                context = (context + full_buffered_text)[-look_back:]
+                buffer = []
+            elif len(buffer) > look_ahead:
+                # Buffer exceeded look-ahead with no match. Emit oldest token safely.
+                current = buffer.pop(0)
+                context = (context + current)[-look_back:]
+                yield current
+
+        # 3. Flush remaining buffer
         while buffer:
-            current = buffer.pop(0)
-            full_context = context + "".join(buffer)
-            processed = await self.evaluate_chunk(full_context, current)
-            context = (context + current)[-look_back:]
-            yield processed
-
-class FastAPIFirewallRoute(APIRoute):
-    def __init__(self, *args, engine: FirewallEngine = None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.engine = engine
-
-    def get_route_handler(self):
-        original_route_handler = super().get_route_handler()
-
-        async def custom_route_handler(request: Request) -> Response:
-            response: Response = await original_route_handler(request)
-            if self.engine and isinstance(response, StreamingResponse):
-                original_iterator = response.body_iterator
-                response.body_iterator = self.engine.stream_filter(original_iterator)
-            return response
-
-        return custom_route_handler
-
-app = FastAPI()
-
-@app.get("/")
-async def read_root():
-    return {"message": "Hello World"}
+            full_buffered_text = "".join(buffer)
+            full_context = context + full_buffered_text
+            processed_text, matched = await self.evaluate_buffer(full_context, full_buffered_text)
+            
+            if matched:
+                yield processed_text
+                context = (context + full_buffered_text)[-look_back:]
+                buffer = []
+            else:
+                current = buffer.pop(0)
+                context = (context + current)[-look_back:]
+                yield current
